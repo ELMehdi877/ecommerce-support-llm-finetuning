@@ -1,15 +1,15 @@
-import gc
+import json
+import subprocess
+import sys
 import time
+from threading import Thread
 import pandas as pd
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
-from threading import Thread
-from vllm import LLM, SamplingParams
 
 MODEL_PATH = "../qwen2.5-1.5b-ecommerce-merged"
 SYSTEM_PROMPT = "You are a helpful and polite e-commerce customer support assistant."
 
-# 20 requêtes clients représentatives (support e-commerce)
 TEST_PROMPTS = [
     "I want to cancel my order {{Order Number}} immediately.",
     "Where is my package? Tracking shows no update for 3 days.",
@@ -33,127 +33,145 @@ TEST_PROMPTS = [
     "Is there a cancellation fee if I cancel before shipping?"
 ]
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+def get_formatted_prompts():
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
+    prompts = []
+    for p in TEST_PROMPTS:
+        messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": p}
+        ]
+        prompts.append(tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+    return tokenizer, prompts
 
-def format_prompt(user_msg):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg}
-    ]
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+def run_hf():
+    tokenizer, formatted_prompts = get_formatted_prompts()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
-formatted_prompts = [format_prompt(p) for p in TEST_PROMPTS]
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        MODEL_PATH,
+        torch_dtype=torch.bfloat16,
+        device_map="auto"
+    )
+    hf_model.eval()
 
-# ==============================================================================
-# 1. BENCHMARK HUGGING FACE TRANSFORMERS
-# ==============================================================================
-print("=== 1. BENCHMARK HUGGING FACE TRANSFORMERS ===")
-torch.cuda.empty_cache()
-torch.cuda.reset_peak_memory_stats()
-
-hf_model = AutoModelForCausalLM.from_pretrained(
-    MODEL_PATH,
-    torch_dtype=torch.bfloat16,
-    device_map="auto"
-)
-hf_model.eval()
-
-# Mesure du TTFT (Time To First Token) sur la 1ère requête via streaming
-inputs_first = tokenizer(formatted_prompts[0], return_tensors="pt").to("cuda")
-streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
-gen_kwargs = dict(
-    **inputs_first,
-    streamer=streamer,
-    max_new_tokens=150,
-    temperature=0.1,
-    do_sample=True,
-    pad_token_id=tokenizer.eos_token_id
-)
-
-t0_ttft = time.perf_counter()
-thread = Thread(target=hf_model.generate, kwargs=gen_kwargs)
-thread.start()
-for _ in streamer:
-    hf_ttft = (time.perf_counter() - t0_ttft) * 1000  # en ms
-    break
-thread.join()
-
-# Mesure du temps total et Throughput sur les 20 requêtes
-hf_total_tokens = 0
-t0_hf = time.perf_counter()
-for prompt in formatted_prompts:
-    inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+    # Warmup
+    w_in = tokenizer(formatted_prompts[0], return_tensors="pt").to("cuda")
     with torch.no_grad():
-        outputs = hf_model.generate(
-            **inputs,
-            max_new_tokens=150,
-            temperature=0.1,
-            do_sample=True,
-            pad_token_id=tokenizer.eos_token_id
-        )
-    hf_total_tokens += outputs[0].shape[0] - inputs["input_ids"].shape[1]
+        _ = hf_model.generate(**w_in, max_new_tokens=5, pad_token_id=tokenizer.eos_token_id)
 
-hf_total_time = time.perf_counter() - t0_hf
-hf_throughput = hf_total_tokens / hf_total_time
-hf_vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+    # TTFT via streaming
+    inputs_first = tokenizer(formatted_prompts[0], return_tensors="pt").to("cuda")
+    streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+    gen_kwargs = dict(
+        **inputs_first,
+        streamer=streamer,
+        max_new_tokens=150,
+        temperature=0.1,
+        do_sample=True,
+        pad_token_id=tokenizer.eos_token_id
+    )
+    t0_ttft = time.perf_counter()
+    thread = Thread(target=hf_model.generate, kwargs=gen_kwargs)
+    thread.start()
+    hf_ttft = 0.0
+    for _ in streamer:
+        hf_ttft = (time.perf_counter() - t0_ttft) * 1000
+        break
+    thread.join()
 
-# Libération mémoire GPU avant vLLM
-del hf_model
-gc.collect()
-torch.cuda.empty_cache()
+    # Temps total et Throughput sur 20 requêtes
+    hf_total_tokens = 0
+    t0_hf = time.perf_counter()
+    for prompt in formatted_prompts:
+        inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+        with torch.no_grad():
+            outputs = hf_model.generate(
+                **inputs,
+                max_new_tokens=150,
+                temperature=0.1,
+                do_sample=True,
+                pad_token_id=tokenizer.eos_token_id
+            )
+        hf_total_tokens += outputs[0].shape[0] - inputs["input_ids"].shape[1]
 
-# ==============================================================================
-# 2. BENCHMARK vLLM (PagedAttention + Continuous Batching)
-# ==============================================================================
-print("\n=== 2. BENCHMARK vLLM ===")
-torch.cuda.reset_peak_memory_stats()
+    hf_total_time = time.perf_counter() - t0_hf
+    hf_throughput = hf_total_tokens / hf_total_time
+    hf_vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
-llm = LLM(
-    model=MODEL_PATH,
-    dtype="bfloat16",
-    gpu_memory_utilization=0.80,
-    max_model_len=1024
-)
-
-sampling_params = SamplingParams(temperature=0.1, max_tokens=150)
-
-# Warmup rapide
-_ = llm.generate([formatted_prompts[0]], sampling_params, use_tqdm=False)
-
-# Mesure TTFT approximé sur 1 requête isolée
-t0_vllm_ttft = time.perf_counter()
-_ = llm.generate([formatted_prompts[0]], SamplingParams(temperature=0.1, max_tokens=1), use_tqdm=False)
-vllm_ttft = (time.perf_counter() - t0_vllm_ttft) * 1000  # en ms
-
-# Mesure du temps total et Throughput sur les 20 requêtes en batch continu
-t0_vllm = time.perf_counter()
-vllm_outputs = llm.generate(formatted_prompts, sampling_params, use_tqdm=False)
-vllm_total_time = time.perf_counter() - t0_vllm
-
-vllm_total_tokens = sum(len(out.outputs[0].token_ids) for out in vllm_outputs)
-vllm_throughput = vllm_total_tokens / vllm_total_time
-vllm_vram_gb = torch.cuda.max_memory_reserved() / (1024 ** 3)
-
-# ==============================================================================
-# 3. TABLEAU COMPARATIF FINAL
-# ==============================================================================
-comparison_df = pd.DataFrame([
-    {
+    res = {
         "Moteur d'inférence": "Hugging Face Transformers (BF16)",
         "Temps total 20 req (s)": round(hf_total_time, 2),
         "TTFT (ms)": round(hf_ttft, 2),
         "Throughput (tokens/s)": round(hf_throughput, 2),
         "VRAM utilisée (Go)": round(hf_vram_gb, 2)
-    },
-    {
+    }
+    with open("/tmp/hf_bench.json", "w") as f:
+        json.dump(res, f)
+
+def run_vllm():
+    from vllm import LLM, SamplingParams
+    _, formatted_prompts = get_formatted_prompts()
+
+    llm = LLM(
+        model=MODEL_PATH,
+        dtype="bfloat16",
+        gpu_memory_utilization=0.35,
+        max_model_len=1024,
+        enforce_eager=True
+    )
+
+    sampling_params = SamplingParams(temperature=0.1, max_tokens=150)
+
+    # Warmup
+    _ = llm.generate([formatted_prompts[0]], sampling_params, use_tqdm=False)
+
+    # TTFT sur 1 token
+    t0_ttft = time.perf_counter()
+    _ = llm.generate([formatted_prompts[0]], SamplingParams(temperature=0.1, max_tokens=1), use_tqdm=False)
+    vllm_ttft = (time.perf_counter() - t0_ttft) * 1000
+
+    # Temps total et Throughput sur 20 requêtes en Continuous Batching
+    t0_vllm = time.perf_counter()
+    vllm_outputs = llm.generate(formatted_prompts, sampling_params, use_tqdm=False)
+    vllm_total_time = time.perf_counter() - t0_vllm
+
+    vllm_total_tokens = sum(len(out.outputs[0].token_ids) for out in vllm_outputs)
+    vllm_throughput = vllm_total_tokens / vllm_total_time
+
+    # Mesure VRAM GPU réelle utilisée via nvidia-smi
+    smi_out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,nounits,noheader"]
+    ).decode().strip().splitlines()[0]
+    vllm_vram_gb = float(smi_out) / 1024.0
+
+    res = {
         "Moteur d'inférence": "vLLM (PagedAttention + Batching)",
         "Temps total 20 req (s)": round(vllm_total_time, 2),
         "TTFT (ms)": round(vllm_ttft, 2),
         "Throughput (tokens/s)": round(vllm_throughput, 2),
         "VRAM utilisée (Go)": round(vllm_vram_gb, 2)
     }
-])
+    with open("/tmp/vllm_bench.json", "w") as f:
+        json.dump(res, f)
 
-print("\n=== RÉSULTATS BENCHMARK : TRANSFORMERS VS vLLM ===")
-print(comparison_df.to_string(index=False))
-comparison_df.to_csv("../benchmark_vllm_vs_hf.csv", index=False)
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "hf":
+        run_hf()
+    elif len(sys.argv) > 1 and sys.argv[1] == "vllm":
+        run_vllm()
+    else:
+        print("=== 1/2 : Exécution Benchmark Hugging Face Transformers (processus isolé) ===")
+        subprocess.run([sys.executable, __file__, "hf"], check=True)
+
+        print("\n=== 2/2 : Exécution Benchmark vLLM (processus isolé) ===")
+        subprocess.run([sys.executable, __file__, "vllm"], check=True)
+
+        hf_res = json.load(open("/tmp/hf_bench.json"))
+        vllm_res = json.load(open("/tmp/vllm_bench.json"))
+        df = pd.DataFrame([hf_res, vllm_res])
+
+        print("\n=== RÉSULTATS BENCHMARK : TRANSFORMERS VS vLLM ===")
+        print(df.to_string(index=False))
+        df.to_csv("../benchmark_vllm_vs_hf.csv", index=False)
