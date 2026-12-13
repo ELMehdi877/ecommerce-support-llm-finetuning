@@ -13,6 +13,29 @@ Ce projet présente un pipeline complet de **Fine-Tuning** et d'**optimisation d
 
 ---
 
+## 📊 Résultats Clés & Benchmarks
+
+### 1. Évaluation du Fine-Tuning (100 échantillons du jeu de test)
+
+| Modèle | Pic VRAM | Meilleure Val Loss | BLEU | ROUGE-1 | ROUGE-2 | ROUGE-L | BERTScore F1 | Score Humain (/5) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Qwen2.5-1.5B Initial (Baseline)** | — | — | 7.18 | 35.99 | 10.17 | 20.76 | 86.53 | 2.80 / 5 |
+| **Qwen2.5-1.5B + LoRA (BF16)** | — | 0.5434 (Ep. 3) | 27.28 | 55.22 | 28.53 | 39.64 | 91.53 | 4.78 / 5 |
+| **Qwen2.5-1.5B + QLoRA (4-bit NF4)** | **5.08 Go** | **0.5449 (Ep. 4)** | **28.43** | **56.10** | **29.93** | **40.78** | **91.82** | **4.90 / 5** |
+
+* **Modèle final retenu :** **Qwen2.5-1.5B + QLoRA (checkpoint-2688)** pour sa supériorité sur toutes les métriques automatiques et humaines, sa préservation stricte des *placeholders* métier et son empreinte mémoire minimale (`5.08 Go VRAM`).
+
+### 2. Benchmark d'Inférence : Hugging Face Transformers vs vLLM (20 requêtes simultanées)
+
+| Moteur d'inférence | Temps total 20 req (s) | TTFT (ms) | Throughput (tokens/s) | VRAM réservée (Go) | Gain de vitesse |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Hugging Face Transformers (BF16)** | 67.28 s | 38.69 ms | 35.66 tok/s | 2.90 Go | 1× (Référence) |
+| **vLLM (PagedAttention + Batching)** | **3.95 s** | **29.27 ms** | **598.50 tok/s** | 16.47 Go* | **17.0× plus rapide** |
+
+*\*Inclut `2.97 Go` pour les poids du modèle et `12.86 Go` pré-alloués dynamiquement pour le KV Cache PagedAttention (capacité jusqu'à 458 requêtes concurrentes).*
+
+---
+
 ## 🏗️ Architecture et méthodologie du projet
 
 ### **Étape 1 — Exploration des données et preprocessing NLP**
@@ -33,15 +56,15 @@ Ce projet présente un pipeline complet de **Fine-Tuning** et d'**optimisation d
 
 ### **Étape 4 — Optimisation avec QLoRA (4-bit) et évaluation comparative**
 * **4.1 & 4.2 — Quantification :** Formats numériques (`FP32`, `FP16`, `BF16`, `INT4`), quantification **NF4** (*NormalFloat 4-bit*), *Double Quantization* et *Paged Optimizers*.
-* **4.3 & 4.4 — Entraînement QLoRA :** Chargement du modèle quantifié via `BitsAndBytesConfig`, entraînement sur 10 epochs et mesure comparative de la consommation VRAM et du temps d'exécution par rapport à LoRA BF16.
+* **4.3 & 4.4 — Entraînement QLoRA :** Chargement du modèle quantifié via `BitsAndBytesConfig` (`4-bit NF4`), entraînement sur 10 epochs (optimum atteint à l'**Epoch 4** avec `Val Loss = 0.5449` et **5.08 Go VRAM**).
 * **4.5 — Évaluation quantitative :** Comparaison sur 100 échantillons du jeu de test (*Initial vs LoRA vs QLoRA*) selon les métriques **BLEU**, **ROUGE-1 / ROUGE-2 / ROUGE-L** et **BERTScore F1**.
-* **4.6 — Évaluation humaine & Hallucinations :** Analyse qualitative selon 4 critères (pertinence, exactitude, cohérence, ton) et justification du modèle retenu pour la production.
+* **4.6 — Évaluation humaine & Hallucinations :** Grille d'évaluation qualitative (pertinence, exactitude métier, cohérence, absence d'hallucinations), élimination des faux positifs de refus et justification du choix final de **QLoRA**.
 
 ### **Étape 5 — Optimisation avec vLLM et application finale**
-* **5.1 — Moteur d'inférence vLLM :** Gestion dynamique de la mémoire par **PagedAttention**, optimisation du **KV Cache** et **Continuous Batching**.
-* **5.2 — Déploiement API :** Fusion des adaptateurs finaux avec le modèle de base et exposition d'une API compatible OpenAI via vLLM.
-* **5.3 — Benchmark Transformers vs vLLM :** Comparaison de la latence totale, du **TTFT** (*Time To First Token*), du **Throughput** (tokens/s) et de l'empreinte VRAM.
-* **5.4 — Application Chatbot :** Interface utilisateur interactive connectée à l'API vLLM pour le support client en temps réel.
+* **5.1 — Moteur d'inférence vLLM :** Gestion dynamique de la mémoire par **PagedAttention** (élimination de la fragmentation mémoire via des blocs non contigus), optimisation du **KV Cache** et **Continuous Batching** (insertion dynamique des nouvelles requêtes à chaque itération sans attendre la fin du batch complet).
+* **5.2 — Fusion & Déploiement API :** Fusion des poids QLoRA avec `Qwen2.5-1.5B-Instruct` (`src/merge_model.py`) et exposition d'un serveur API compatible OpenAI via vLLM (`port 8000`).
+* **5.3 — Benchmark Transformers vs vLLM :** Mesure comparative en processus isolés (`src/benchmark_vllm_vs_hf.py`) démontrant un gain de **17× en latence totale** et **16.8× en débit (tokens/s)**.
+* **5.4 — Application Chatbot :** Interface conversationnelle interactive **Gradio** (`src/app.py`) connectée en streaming à l'API vLLM pour le support client en temps réel.
 
 ---
 
@@ -49,15 +72,20 @@ Ce projet présente un pipeline complet de **Fine-Tuning** et d'**optimisation d
 
 ```text
 ecommerce-support-llm-finetuning/
-├── bitext_qwen_prepared/                # Dataset nettoyé, formaté en ChatML et splitté (80/10/10)
-├── qwen2.5-1.5b-ecommerce-lora/         # Adaptateurs LoRA finaux (meilleur checkpoint BF16)
-├── qwen2.5-1.5b-ecommerce-qlora/        # Adaptateurs QLoRA finaux (4-bit NF4)
+├── bitext_qwen_prepared/                 # Dataset nettoyé, formaté en ChatML et splitté (80/10/10)
+├── qwen2.5-1.5b-ecommerce-lora/          # Adaptateurs LoRA finaux (meilleur checkpoint BF16)
+├── qwen2.5-1.5b-ecommerce-qlora/         # Adaptateurs QLoRA finaux retenus (4-bit NF4)
 ├── src/
-│   ├── script.ipynb                     # Notebook principal documenté (Étapes 1 à 4)
-│   └── run_step4.py                     # Script autonome d'entraînement QLoRA & évaluation
+│   ├── script.ipynb                      # Notebook principal documenté (Étapes 1 à 5)
+│   ├── run_step4.py                      # Script autonome d'entraînement QLoRA & évaluation
+│   ├── merge_model.py                    # Script de fusion QLoRA + Qwen2.5-1.5B-Instruct
+│   ├── benchmark_vllm_vs_hf.py           # Benchmark comparatif isolé Transformers vs vLLM
+│   ├── app.py                            # Interface Chatbot Gradio connectée à l'API vLLM
+│   └── step4_logs.txt                    # Journaux complets d'entraînement et d'évaluation
 ├── evaluation_predictions_comparison.csv # Prédictions comparatives (Baseline vs LoRA vs QLoRA)
-├── requirements.txt                     # Dépendances Python et versions compatibles
-└── README.md                            # Documentation complète du projet
+├── benchmark_vllm_vs_hf.csv              # Résultats chiffrés du benchmark vLLM vs Transformers
+├── requirements.txt                      # Dépendances Python et versions compatibles
+└── README.md                             # Documentation complète du projet
 ```
 
 ---
@@ -69,39 +97,27 @@ ecommerce-support-llm-finetuning/
 git clone https://github.com/ELMehdi877/ecommerce-support-llm-finetuning.git
 cd ecommerce-support-llm-finetuning
 pip install -r requirements.txt
+pip install vllm gradio openai
 ```
 
-### 2. Inférence rapide avec le modèle fine-tuné (LoRA)
-```python
-import torch
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
+### 2. Fusionner le modèle QLoRA et déployer le serveur vLLM + Chatbot
+```bash
+cd src
 
-BASE_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
-ADAPTER_PATH = "./qwen2.5-1.5b-ecommerce-lora"
+# 1. Fusionner l'adaptateur QLoRA avec le modèle de base
+python3 merge_model.py
 
-tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
-base_model = AutoModelForCausalLM.from_pretrained(
-    BASE_MODEL,
-    torch_dtype=torch.bfloat16,
-    device_map="auto"
-)
-model = PeftModel.from_pretrained(base_model, ADAPTER_PATH)
-model.eval()
+# 2. Lancer le serveur API vLLM (compatible OpenAI) en arrière-plan
+nohup python3 -m vllm.entrypoints.openai.api_server \
+  --model ../qwen2.5-1.5b-ecommerce-merged \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.35 \
+  --max-model-len 1024 \
+  --enforce-eager \
+  --port 8000 > vllm_server.log 2>&1 &
 
-messages = [
-    {"role": "system", "content": "You are a helpful and polite e-commerce customer support assistant."},
-    {"role": "user", "content": "I want assistance to swap some items of order {{Order Number}}"}
-]
-
-prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
-
-with torch.no_grad():
-    outputs = model.generate(**inputs, max_new_tokens=150, temperature=0.3, do_sample=True)
-
-response = tokenizer.decode(outputs[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
-print(response)
+# 3. Lancer l'interface utilisateur Chatbot Gradio
+python3 app.py
 ```
 
 ---
@@ -112,4 +128,4 @@ print(response)
 * **Dataset :** `bitext/Bitext-customer-support-llm-chatbot-training-dataset`
 * **Fine-Tuning & Quantification :** PyTorch, Hugging Face `transformers`, `peft`, `trl` (`SFTTrainer`), `bitsandbytes`
 * **Évaluation :** `evaluate`, `sacrebleu`, `rouge-score`, `bert-score`
-* **Inférence & Déploiement :** `vLLM`
+* **Inférence & Application :** `vLLM`, `OpenAI Python SDK`, `Gradio`
